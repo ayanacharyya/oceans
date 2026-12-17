@@ -289,13 +289,13 @@ def plot_line_ratio_diagram(df, ax, args, ynum='OIII', yden='Hb', xnum='NeIII', 
 def plot_ohno_bpt(df_spec, args, fig_dir, figname, title=''):
     '''
     Plots the OHNO and BPT diagrams side by side, for a given dataframe of integrated line fluxes
-    Saves the figure as fig_dir/figname
+    Saves the figure as fig_dir/figname; title is only used in the printed summary (the figure has no title)
     Returns the figure handle
     '''
     # -------------setup the figure-----------------
     nrow, ncol = 1, 2
     fig, axes = plt.subplots(nrow, ncol, figsize=(10, 5))
-    fig.subplots_adjust(left=0.08, right=0.88, top=0.9, bottom=0.13, wspace=0., hspace=0.1)
+    fig.subplots_adjust(left=0.08, right=0.88, top=0.97, bottom=0.13, wspace=0., hspace=0.1)
     redshift = df_spec['redshift'][np.isfinite(df_spec['redshift'])]
     cmin, cmax = (redshift.min(), redshift.max()) if len(redshift) > 0 else (None, None)
     ylim = [-1.4, 1.2]
@@ -305,8 +305,7 @@ def plot_ohno_bpt(df_spec, args, fig_dir, figname, title=''):
     axes[1], uid_bpt = plot_line_ratio_diagram(df_spec, axes[1], args, ynum='OIII', yden='Hb', xnum='NII', xden='Ha', diag='BPT', xlim=[-1.8, 1.6], ylim=ylim, cmin=cmin, cmax=cmax, hide_xaxis=False, hide_yaxis=True, hide_cbar=False)
 
     n_plotted = len(set(uid_ohno) | set(uid_bpt)) # unique objects (ID + pointing) on either diagram
-    snr_text = f' (SNR $\\geq$ {args.snr_cut:g}, else limits)' if args.snr_cut is not None else ''
-    fig.text(0.08, 0.98, f'{title}{snr_text}: {n_plotted} of {len(df_spec)} galaxies plotted', fontsize=args.fontsize / args.fontfactor, c='k', ha='left', va='top')
+    print(f'{title}: {n_plotted} of {len(df_spec)} galaxies plotted on either diagram')
 
     # ---------saving figures-------------------
     save_fig(fig, fig_dir, figname, args)

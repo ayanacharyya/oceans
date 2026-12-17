@@ -1,12 +1,17 @@
 '''
     Filename: plot_ohno.py
-    Notes: Compares OHNO and BPT diagrams for OCEANS data, using the narrow-component integrated fluxes from OCEANS_narrow_fluxes.fits (default)
+    Notes: Compares BPT (left) and OHNO (right) diagrams for OCEANS data, using the narrow-component integrated fluxes from OCEANS_narrow_fluxes.fits (default)
+           Tests how well the OHNO AGN/SF demarcation of Acharyya+26 (NebulaBayes-based, red line) recovers the BPT classification: objects above the Kewley+01 line on the BPT are plotted as stars on both panels, and the BPT vs OHNO classifications are printed as tables
+           By default, both panels show the same objects (those that can be placed on both diagrams); with --independent_samples, each panel shows every object that can be placed on it
            With --use_kinfit_fluxes, instead derives integrated fluxes from the 1-component fits to the 2D NIRSpec spectra in the kinematic fit pickles
            With --snr_cut, lines below the SNR cut are treated as non-detections (upper limit on flux = snr_cut x uncertainty), and the line ratios are plotted as upper/lower limits accordingly
+           With --discard_nondetections (along with --snr_cut), lines below the SNR cut are instead discarded, so any object with a non-detected line is dropped from that diagram
            Objects are uniquely identified by ID + pointing (the same ID can occur in different pointings)
     Author : Ayan
     Created: 04-06-26, 17-12-26
     Example: run plot_ohno.py --snr_cut 3
+             run plot_ohno.py --snr_cut 3 --discard_nondetections
+             run plot_ohno.py --snr_cut 3 --independent_samples
              run plot_ohno.py --use_kinfit_fluxes --snr_cut 3
 '''
 
@@ -48,6 +53,7 @@ def apply_snr_cut(df, args):
     Flags each line in a dataframe as detected or not, by adding two columns per line:
         '<line>_det': True if the line is detected, i.e. has a finite flux and uncertainty and SNR >= args.snr_cut
         '<line>_lim': for non-detections (finite flux and uncertainty but SNR < args.snr_cut), the upper limit on the flux = args.snr_cut x uncertainty; NaN otherwise
+    If args.discard_nondetections is set, non-detections get no upper limit (i.e. '<line>_lim' is NaN), so any ratio involving them is unconstrained and the object is dropped from that diagram
     If args.snr_cut is not provided, every line with a finite, positive flux and finite uncertainty counts as detected, and there are no upper limits
     Lines with NaN flux or uncertainty (i.e. not measured) are neither detected nor upper limits
     Returns pandas dataframe
@@ -58,8 +64,13 @@ def apply_snr_cut(df, args):
         measured = np.isfinite(df[line]) & np.isfinite(df[f'{line}_u'])
         if args.snr_cut is not None:
             detected = measured & (df[line] >= args.snr_cut * df[f'{line}_u'])
-            df[f'{line}_lim'] = np.where(measured & ~detected, args.snr_cut * df[f'{line}_u'], np.nan)
-            print(f'\t{(measured & ~detected).sum()} of {measured.sum()} objects with measured {line} have SNR < {args.snr_cut:g}, so treating them as upper limits')
+            if args.discard_nondetections:
+                df[f'{line}_lim'] = np.nan
+                action_text = 'discarding them'
+            else:
+                df[f'{line}_lim'] = np.where(measured & ~detected, args.snr_cut * df[f'{line}_u'], np.nan)
+                action_text = 'treating them as upper limits'
+            print(f'\t{(measured & ~detected).sum()} of {measured.sum()} objects with measured {line} have SNR < {args.snr_cut:g}, so {action_text}')
         else:
             detected = measured & (df[line] > 0)
             df[f'{line}_lim'] = np.nan
@@ -210,85 +221,187 @@ def read_kinfit_fluxes(files, line_dict):
     return df_spec
 
 # --------------------------------------------------------------------------------------------------------------------
+# AGN/SF demarcation lines: y = func(x), with AGN above the line (and, for the hyperbolic lines, everywhere to the right of the vertical asymptote)
+DEMARCATION_DICT = {'K01': {'func': lambda x: 0.61 / (x - 0.47) + 1.19, 'asymptote': 0.47, 'label': 'Kewley+01', 'color': 'k', 'ls': 'solid'}, # BPT, maximum starburst line
+                    'K03': {'func': lambda x: 0.61 / (x - 0.05) + 1.3, 'asymptote': 0.05, 'label': 'Kauffmann+03', 'color': 'k', 'ls': 'dashed'}, # BPT
+                    'B22': {'func': lambda x: 0.35 / (2.8 * x - 0.8) + 0.64, 'asymptote': 0.8 / 2.8, 'label': 'Backhaus+22', 'color': 'k', 'ls': 'solid'}, # OHNO, Eq 3 of Backhaus+22
+                    'A26': {'func': lambda x: np.poly1d([0.09, -0.03, 0.01, 0.70])(x), 'asymptote': None, 'label': 'Acharyya+26 (NB)', 'color': 'tab:red', 'ls': 'solid'}, # OHNO, NebulaBayes-based line from Acharyya+26; same as the 'NB' case in AGN_func() in passage/make_diagnostic_maps.py; x-axis is [NeIII]3869/[OII]3727,3729 without HeI
+                    }
+DIAG_LINES_DICT = {'BPT': ['K01', 'K03'], 'OHNO': ['B22', 'A26']}
+
+# --------------------------------------------------------------------------------------------------------------------
+def is_above_demarcation(x, y, line):
+    '''
+    Determines whether given point(s) (x, y) lie in the AGN region of a given demarcation line (key of DEMARCATION_DICT), i.e. above the line, or to the right of its vertical asymptote (if any)
+    Returns boolean array
+    '''
+    this_line = DEMARCATION_DICT[line]
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    if this_line['asymptote'] is None:
+        return y > this_line['func'](x)
+    else:
+        with np.errstate(divide='ignore', invalid='ignore'):
+            return (x >= this_line['asymptote']) | (y > this_line['func'](x))
+
+# --------------------------------------------------------------------------------------------------------------------
+def classify_with_limits(df_data, line, extent=5.):
+    '''
+    Classifies each object in a dataframe (as returned by get_diagram_data()) as AGN or SF with respect to a given demarcation line, accounting for limits:
+    for a limit, the true ratio can lie anywhere along the arrow, so the region allowed by the limit(s) (out to extent dex) is sampled, and the object is
+        'AGN' if the whole allowed region lies on the AGN side of the line
+        'SF' if the whole allowed region lies on the SF side of the line
+        'ambiguous' if the allowed region straddles the line
+    Measurement uncertainties are not accounted for, i.e. detections are classified by their nominal position
+    Returns pandas Series of class labels, indexed by uid
+    '''
+    classes = []
+    steps = np.linspace(0, extent, 101)
+    for _, row in df_data.iterrows():
+        xs = row['x'] + (row['x_lim'] * steps if row['x_lim'] != 0 else 0.)
+        ys = row['y'] + (row['y_lim'] * steps if row['y_lim'] != 0 else 0.)
+        xx, yy = np.meshgrid(np.atleast_1d(xs), np.atleast_1d(ys))
+        above = is_above_demarcation(xx, yy, line)
+        classes.append('AGN' if above.all() else 'SF' if (~above).all() else 'ambiguous')
+
+    return pd.Series(classes, index=df_data['uid'].values, dtype=object)
+
+# --------------------------------------------------------------------------------------------------------------------
 def overplot_demarcation(ax, diag):
     '''
     Overplots the AGN/SF demarcation line(s) for a given line ratio diagram on a given axis handle
-    OHNO: Backhaus+22; BPT: Kewley+01 (maximum starburst) and Kauffmann+03
+    BPT: Kewley+01 (maximum starburst) and Kauffmann+03; OHNO: Backhaus+22 and Acharyya+26 (NebulaBayes)
     Returns the axis handle
     '''
-    if diag == 'OHNO':
-        xarr = np.linspace(-3, 0.8 / 2.8 - 0.01, 200) # asymptote at log([NeIII]/[OII]) = 0.8/2.8
-        ax.plot(xarr, 0.35 / (2.8 * xarr - 0.8) + 0.64, c='k', ls='solid', lw=1, label='Backhaus+22')
-    elif diag == 'BPT':
-        xarr = np.linspace(-3, 0.47 - 0.01, 200) # asymptote at log([NII]/Ha) = 0.47
-        ax.plot(xarr, 0.61 / (xarr - 0.47) + 1.19, c='k', ls='solid', lw=1, label='Kewley+01')
-        xarr = np.linspace(-3, 0.05 - 0.01, 200) # asymptote at log([NII]/Ha) = 0.05
-        ax.plot(xarr, 0.61 / (xarr - 0.05) + 1.3, c='k', ls='dashed', lw=1, label='Kauffmann+03')
-    else:
+    if diag not in DIAG_LINES_DICT:
         print(f'No demarcation line available for {diag} diagram')
+        return ax
+
+    for line in DIAG_LINES_DICT[diag]:
+        this_line = DEMARCATION_DICT[line]
+        xmax = this_line['asymptote'] - 0.01 if this_line['asymptote'] is not None else 3
+        xarr = np.linspace(-3, xmax, 300)
+        ax.plot(xarr, this_line['func'](xarr), c=this_line['color'], ls=this_line['ls'], lw=1.5 if this_line['color'] != 'k' else 1, label=this_line['label'])
 
     return ax
 
 # --------------------------------------------------------------------------------------------------------------------
-def plot_line_ratio_diagram(df, ax, args, ynum='OIII', yden='Hb', xnum='NeIII', xden='OII', diag='OHNO', xlim=None, ylim=None, cmin=None, cmax=None, hide_xaxis=False, hide_yaxis=False, hide_cbar=True):
+def get_diagram_data(df, xnum, xden, ynum, yden, diag):
     '''
-    Plots a given line ratio diagram (e.g. OHNO, BPT) using integrated fluxes from a dataframe (already passed through apply_snr_cut()), on a given axis handle, color-coded by redshift
-    Objects with all four lines detected are plotted as filled circles with error bars
-    Objects where one line of a ratio is not detected are plotted as open circles with arrows, pointing in the direction(s) of the upper/lower limit(s)
-    Objects where neither line of a ratio is detected (or either is not measured) are not plotted, since that ratio is unconstrained
-    If any of the required lines are missing from the dataframe, or no object can be plotted, the axis is annotated accordingly instead
-    Returns the axis handle, and the list of unique IDs (ID + pointing) plotted
+    Computes the log line ratios (with uncertainties and limits) for a given line ratio diagram, for all objects in a dataframe (already passed through apply_snr_cut()) where both ratios are constrained
+    Returns pandas dataframe with columns uid, redshift, x, x_u, x_lim, y, y_u, y_lim (limit type: 0 = measured, +1 = lower limit, -1 = upper limit), and the list of required lines that are missing altogether
     '''
-    label_dict = {'OIII': r'[OIII]', 'Hb': r'H$\beta$', 'NeIII': r'[NeIII]', 'OII': r'[OII]', 'NII': r'[NII]', 'Ha': r'H$\alpha$'}
-    arrow_length = 0.25 # dex
     required_lines = [ynum, yden, xnum, xden]
     missing_lines = [item for item in required_lines if item not in df.columns or f'{item}_u' not in df.columns or df[item].isna().all()] # lines absent from the dataframe, or NaN for all objects
+    columns = ['uid', 'redshift', 'x', 'x_u', 'x_lim', 'y', 'y_u', 'y_lim']
 
-    # -----------computing log line ratios with uncertainties and limits--------------
     if len(missing_lines) > 0:
         print(f'Lines {missing_lines} not available for any object, so cannot plot the {diag} diagram')
-        df = df.iloc[0:0]
-        x, x_u, x_lim, y, y_u, y_lim = [np.array([]) for _ in range(6)]
-    else:
-        x, x_u, x_lim = get_log_ratio_with_limits(df, xnum, xden)
-        y, y_u, y_lim = get_log_ratio_with_limits(df, ynum, yden)
-        good_mask = np.isfinite(x_lim) & np.isfinite(y_lim)
-        df = df[good_mask].reset_index(drop=True)
-        x, x_u, x_lim, y, y_u, y_lim = [item[good_mask] for item in [x, x_u, x_lim, y, y_u, y_lim]]
+        return pd.DataFrame(columns=columns), missing_lines
 
-    redshift = df['redshift'].values
+    x, x_u, x_lim = get_log_ratio_with_limits(df, xnum, xden)
+    y, y_u, y_lim = get_log_ratio_with_limits(df, ynum, yden)
+    df_data = pd.DataFrame({'uid': df['uid'].values, 'redshift': df['redshift'].values, 'x': x, 'x_u': x_u, 'x_lim': x_lim, 'y': y, 'y_u': y_u, 'y_lim': y_lim})
+    df_data = df_data[np.isfinite(x_lim) & np.isfinite(y_lim)].reset_index(drop=True)
+
+    return df_data, missing_lines
+
+# --------------------------------------------------------------------------------------------------------------------
+def plot_line_ratio_diagram(df, ax, args, ynum='OIII', yden='Hb', xnum='NeIII', xden='OII', diag='OHNO', bpt_class=None, xlim=None, ylim=None, cmin=None, cmax=None, hide_xaxis=False, hide_yaxis=False, hide_cbar=True, show_marker_legend=False):
+    '''
+    Plots a given line ratio diagram (e.g. OHNO, BPT) using integrated fluxes from a dataframe (already passed through apply_snr_cut()), on a given axis handle, color-coded by redshift
+    The marker shape shows each object's BPT class (bpt_class: pandas Series of 'AGN'/'SF'/'ambiguous' indexed by uid, from classify_with_limits() on the BPT diagram):
+        stars = above the Kewley+01 line on the BPT, circles = below it, diamonds = no secure BPT class (straddles the line given its limits, or not on the BPT at all)
+    Objects with all four lines detected are plotted as filled markers with error bars
+    Objects where one line of a ratio is not detected are plotted as open markers with arrows, pointing in the direction(s) of the upper/lower limit(s)
+    Objects where neither line of a ratio is detected (or either is not measured) are not plotted, since that ratio is unconstrained
+    If any of the required lines are missing from the dataframe, or no object can be plotted, the axis is annotated accordingly instead
+    Returns the axis handle, and the dataframe of plotted line ratios (as returned by get_diagram_data())
+    '''
+    label_dict = {'OIII': r'[OIII]', 'Hb': r'H$\beta$', 'NeIII': r'[NeIII]', 'OII': r'[OII]', 'NII': r'[NII]', 'Ha': r'H$\alpha$'}
+    marker_dict = {'AGN': {'marker': '*', 's': 130, 'label': 'BPT: above Kewley+01'},
+                   'SF': {'marker': 'o', 's': 30, 'label': 'BPT: below Kewley+01'},
+                   'none': {'marker': 'D', 's': 20, 'label': 'BPT: no secure class'},
+                   }
+    arrow_length = 0.25 # dex
+
+    # -----------computing log line ratios with uncertainties and limits--------------
+    df_data, missing_lines = get_diagram_data(df, xnum, xden, ynum, yden, diag)
+    x, x_u, x_lim, y, y_u, y_lim, redshift = [df_data[item].values.astype(float) for item in ['x', 'x_u', 'x_lim', 'y', 'y_u', 'y_lim', 'redshift']]
     is_det = (x_lim == 0) & (y_lim == 0)
     n_det, n_lim = is_det.sum(), (~is_det).sum()
     print(f'Plotting {n_det} objects with all lines detected, and {n_lim} objects with limits, on the {diag} diagram')
 
-    # -----------plotting the detections--------------
+    # -----------assigning markers based on BPT class--------------
+    if bpt_class is None: bpt_class = pd.Series(dtype=object)
+    obj_class = df_data['uid'].map(bpt_class).fillna('none').replace('ambiguous', 'none').values
+
+    # -----------plotting error bars and limit arrows--------------
     norm = mplcolors.Normalize(vmin=cmin, vmax=cmax)
     cmap = mplcolormaps['viridis']
-    ax.errorbar(x[is_det], y[is_det], xerr=x_u[is_det], yerr=y_u[is_det], fmt='none', c='grey', lw=0.5, alpha=0.5, zorder=1)
-    p = ax.scatter(x[is_det], y[is_det], c=redshift[is_det], cmap=cmap, norm=norm, s=30, edgecolor='k', lw=0.5, zorder=3)
-
-    # -----------plotting the limits--------------
-    ax.errorbar(x[~is_det], y[~is_det], xerr=x_u[~is_det], yerr=y_u[~is_det], fmt='none', c='grey', lw=0.5, alpha=0.5, zorder=1) # error bars along the measured axis, if any
-    ax.scatter(x[~is_det], y[~is_det], facecolor='none', edgecolor=cmap(norm(redshift[~is_det])), s=30, lw=1, zorder=2)
+    ax.errorbar(x, y, xerr=x_u, yerr=y_u, fmt='none', c='grey', lw=0.5, alpha=0.5, zorder=1) # for limits, error bars along the measured axis, if any
     for xx, yy, xl, yl, zz in zip(x[~is_det], y[~is_det], x_lim[~is_det], y_lim[~is_det], redshift[~is_det]):
         ax.annotate('', xy=(xx + xl * arrow_length, yy + yl * arrow_length), xytext=(xx, yy), arrowprops=dict(arrowstyle='->', color=cmap(norm(zz)), lw=1, shrinkA=0, shrinkB=0), zorder=2)
+
+    # -----------plotting the markers: filled for detections, open for limits--------------
+    for this_class, this_marker in marker_dict.items():
+        det_mask = is_det & (obj_class == this_class)
+        lim_mask = ~is_det & (obj_class == this_class)
+        ax.scatter(x[det_mask], y[det_mask], c=redshift[det_mask], cmap=cmap, norm=norm, marker=this_marker['marker'], s=this_marker['s'], edgecolor='k', lw=0.5, zorder=4 if this_class == 'AGN' else 3)
+        ax.scatter(x[lim_mask], y[lim_mask], facecolor='none', edgecolor=cmap(norm(redshift[lim_mask])), marker=this_marker['marker'], s=this_marker['s'], lw=1, zorder=2)
 
     if len(x) == 0:
         no_data_text = f'{", ".join(missing_lines)} not available' if len(missing_lines) > 0 else 'No object has the\nrequired lines'
         ax.text(0.5, 0.5, no_data_text, c='grey', fontsize=args.fontsize / args.fontfactor, ha='center', va='center', transform=ax.transAxes)
 
-    # -----------demarcation lines and annotations--------------
+    # -----------demarcation lines and legends--------------
     ax = overplot_demarcation(ax, diag)
-    ax.legend(loc='lower left', fontsize=args.fontsize / args.fontfactor)
-    label = f'{diag}: N = {n_det}' + (f' + {n_lim} limits' if n_lim > 0 else '')
-    ax = annotate_axes(ax, f'log {label_dict[xnum]}/{label_dict[xden]}', f'log {label_dict[ynum]}/{label_dict[yden]}', xlim=xlim, ylim=ylim, args=args, label=label, clabel='Redshift', hide_xaxis=hide_xaxis, hide_yaxis=hide_yaxis, hide_cbar=hide_cbar, p=p, cticks_integer=False)
+    if show_marker_legend: # demarcation lines and marker shapes in a single legend
+        line_handles, _ = ax.get_legend_handles_labels()
+        marker_handles = [matplotlib.lines.Line2D([], [], ls='none', marker=item['marker'], markersize=np.sqrt(item['s']), markerfacecolor='grey', markeredgecolor='k', markeredgewidth=0.5, label=item['label']) for item in marker_dict.values()]
+        ax.legend(handles=line_handles + marker_handles, loc='lower left', fontsize=args.fontsize / args.fontfactor / 1.2)
+    else:
+        ax.legend(loc='lower left', fontsize=args.fontsize / args.fontfactor)
 
-    return ax, list(df['uid'])
+    # -----------annotating axes--------------
+    sm = mpl_cm.ScalarMappable(norm=norm, cmap=cmap)
+    sm.set_array([])
+    label = f'{diag}: N = {n_det}' + (f' + {n_lim} limits' if n_lim > 0 else '')
+    ax = annotate_axes(ax, f'log {label_dict[xnum]}/{label_dict[xden]}', f'log {label_dict[ynum]}/{label_dict[yden]}', xlim=xlim, ylim=ylim, args=args, label=label, clabel='Redshift', hide_xaxis=hide_xaxis, hide_yaxis=hide_yaxis, hide_cbar=hide_cbar, p=sm, cticks_integer=False)
+
+    return ax, df_data
+
+# --------------------------------------------------------------------------------------------------------------------
+def compare_bpt_ohno_classes(bpt_class, df_ohno):
+    '''
+    Compares the BPT class (with respect to Kewley+01) of each object with its class on the OHNO diagram, with respect to each OHNO demarcation line, for objects on both diagrams
+    Prints the comparison tables
+    Returns nothing
+    '''
+    df_ohno = df_ohno[df_ohno['uid'].isin(bpt_class.index)]
+    if len(df_ohno) == 0:
+        print('No object is on both the BPT and OHNO diagrams, so cannot compare their classifications')
+        return
+
+    bpt_on_ohno = df_ohno['uid'].map(bpt_class).rename('BPT (Kewley+01)')
+    for line in DIAG_LINES_DICT['OHNO']:
+        ohno_class = classify_with_limits(df_ohno, line).reindex(df_ohno['uid']).values
+        table = pd.crosstab(bpt_on_ohno.values, ohno_class, rownames=['BPT (Kewley+01)'], colnames=[f'OHNO ({DEMARCATION_DICT[line]["label"]})'], margins=True, margins_name='Total')
+        print(f'\nClassification of the {len(df_ohno)} objects on both diagrams, BPT vs OHNO with {DEMARCATION_DICT[line]["label"]}:\n{table}')
+
+        both_secure = (bpt_on_ohno.values != 'ambiguous') & (ohno_class != 'ambiguous')
+        if both_secure.any():
+            n_agree = (bpt_on_ohno.values[both_secure] == ohno_class[both_secure]).sum()
+            n_bpt_agn = (bpt_on_ohno.values[both_secure] == 'AGN').sum()
+            n_agn_recovered = ((bpt_on_ohno.values == 'AGN') & (ohno_class == 'AGN') & both_secure).sum()
+            print(f'Among {both_secure.sum()} objects with a secure class on both: {n_agree} agree; {n_agn_recovered} of {n_bpt_agn} BPT-AGN are also AGN on OHNO with {DEMARCATION_DICT[line]["label"]}')
+
+    return
 
 # --------------------------------------------------------------------------------------------------------------------
 def plot_ohno_bpt(df_spec, args, fig_dir, figname, title=''):
     '''
-    Plots the OHNO and BPT diagrams side by side, for a given dataframe of integrated line fluxes
+    Plots the BPT (left) and OHNO (right) diagrams side by side, for a given dataframe of integrated line fluxes
+    Objects are classified on the BPT with respect to Kewley+01, and that class sets the marker shape on both diagrams (stars = BPT-AGN), to test how well the OHNO demarcation lines recover it
     Saves the figure as fig_dir/figname; title is only used in the printed summary (the figure has no title)
     Returns the figure handle
     '''
@@ -299,13 +412,30 @@ def plot_ohno_bpt(df_spec, args, fig_dir, figname, title=''):
     redshift = df_spec['redshift'][np.isfinite(df_spec['redshift'])]
     cmin, cmax = (redshift.min(), redshift.max()) if len(redshift) > 0 else (None, None)
     ylim = [-1.4, 1.2]
+    n_total = len(df_spec)
+
+    # -------------restricting to the objects that can be placed on both diagrams, unless asked not to-------------------
+    if not args.independent_samples:
+        df_bpt, _ = get_diagram_data(df_spec, 'NII', 'Ha', 'OIII', 'Hb', 'BPT')
+        df_ohno, _ = get_diagram_data(df_spec, 'NeIII', 'OII', 'OIII', 'Hb', 'OHNO')
+        common_uids = set(df_bpt['uid']) & set(df_ohno['uid'])
+        print(f'Using the same {len(common_uids)} objects on both diagrams (out of {len(df_bpt)} on the BPT and {len(df_ohno)} on the OHNO diagram separately)')
+        df_spec = df_spec[df_spec['uid'].isin(common_uids)].reset_index(drop=True)
+
+    # -------------classifying objects on the BPT-------------------
+    df_bpt, _ = get_diagram_data(df_spec, 'NII', 'Ha', 'OIII', 'Hb', 'BPT')
+    bpt_class = classify_with_limits(df_bpt, 'K01')
+    print(f'BPT classes with respect to Kewley+01: {bpt_class.value_counts().to_dict()}')
 
     # -------------making the plot-------------------
-    axes[0], uid_ohno = plot_line_ratio_diagram(df_spec, axes[0], args, ynum='OIII', yden='Hb', xnum='NeIII', xden='OII', diag='OHNO', xlim=[-1.8, 1.2], ylim=ylim, cmin=cmin, cmax=cmax, hide_xaxis=False, hide_yaxis=False, hide_cbar=True)
-    axes[1], uid_bpt = plot_line_ratio_diagram(df_spec, axes[1], args, ynum='OIII', yden='Hb', xnum='NII', xden='Ha', diag='BPT', xlim=[-1.8, 1.6], ylim=ylim, cmin=cmin, cmax=cmax, hide_xaxis=False, hide_yaxis=True, hide_cbar=False)
+    axes[0], df_bpt = plot_line_ratio_diagram(df_spec, axes[0], args, ynum='OIII', yden='Hb', xnum='NII', xden='Ha', diag='BPT', bpt_class=bpt_class, xlim=[-1.8, 1.6], ylim=ylim, cmin=cmin, cmax=cmax, hide_xaxis=False, hide_yaxis=False, hide_cbar=True)
+    axes[1], df_ohno = plot_line_ratio_diagram(df_spec, axes[1], args, ynum='OIII', yden='Hb', xnum='NeIII', xden='OII', diag='OHNO', bpt_class=bpt_class, xlim=[-1.8, 1.2], ylim=ylim, cmin=cmin, cmax=cmax, hide_xaxis=False, hide_yaxis=True, hide_cbar=False, show_marker_legend=True)
 
-    n_plotted = len(set(uid_ohno) | set(uid_bpt)) # unique objects (ID + pointing) on either diagram
-    print(f'{title}: {n_plotted} of {len(df_spec)} galaxies plotted on either diagram')
+    n_plotted = len(set(df_ohno['uid']) | set(df_bpt['uid'])) # unique objects (ID + pointing) on either diagram
+    print(f'{title}: {n_plotted} of {n_total} galaxies plotted on either diagram')
+
+    # -------------comparing the BPT and OHNO classifications-------------------
+    compare_bpt_ohno_classes(bpt_class, df_ohno)
 
     # ---------saving figures-------------------
     save_fig(fig, fig_dir, figname, args)

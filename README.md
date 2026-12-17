@@ -1,21 +1,35 @@
 # oceans
 
-Analysis scripts for the OCEANS JWST/NIRSpec survey. Currently this makes OHNO and BPT emission-line diagnostic diagrams for the OCEANS galaxies.
+Analysis scripts for the OCEANS JWST/NIRSpec survey. Currently this compares the BPT and OHNO emission-line diagnostic diagrams for the OCEANS galaxies, to test how well the OHNO AGN/star-forming dividing line of Acharyya et al. (2026) recovers the BPT classification.
 
 ## Files
 
 | File | What it does |
 |------|--------------|
-| `plot_ohno.py` | Plots the OHNO and BPT diagrams side by side, coloured by redshift |
+| `plot_ohno.py` | Plots the BPT and OHNO diagrams side by side, coloured by redshift, and compares the AGN/SF classifications |
 | `util.py` | Command-line argument parsing and shared helper functions |
 | `header.py` | Common imports and global constants |
 
 ## The diagrams
 
-- **OHNO:** log [OIII]5008/Hβ against log [NeIII]3870/[OII]3727,3729, with the Backhaus et al. (2022) AGN/star-forming dividing line
-- **BPT:** log [OIII]5008/Hβ against log [NII]6584/Hα, with the Kewley et al. (2001) and Kauffmann et al. (2003) dividing lines
+- **BPT (left panel):** log [OIII]5008/Hβ against log [NII]6584/Hα, with the Kewley et al. (2001) and Kauffmann et al. (2003) dividing lines
+- **OHNO (right panel):** log [OIII]5008/Hβ against log [NeIII]3869/[OII]3727,3729, with the Backhaus et al. (2022) dividing line and the Acharyya et al. (2026) line (red), y = 0.09x³ − 0.03x² + 0.01x + 0.70, derived from NebulaBayes models
 
 The two [OII] lines are added together, with their uncertainties added in quadrature.
+
+## Comparing the classifications
+
+Each galaxy is classified on the BPT as AGN (above the Kewley+01 line) or star-forming (below it). That class sets the marker shape on **both** panels:
+
+- star: above Kewley+01 on the BPT
+- circle: below Kewley+01 on the BPT
+- diamond: no secure BPT class (its limits let it lie on either side of the line, or it isn't on the BPT)
+
+So stars that fall below the red line on the OHNO panel are BPT-AGN that the Acharyya+26 line would call star-forming.
+
+The script also prints a table comparing the BPT class with the OHNO class from each OHNO line, for the galaxies on both diagrams. For a limit, the true ratio can lie anywhere along its arrow, so a galaxy only gets a secure class if the whole arrow is on one side of the line; otherwise it is "ambiguous". Measurement errors are not taken into account in this classification.
+
+By default, both panels show the same galaxies: those that can be placed on both diagrams. Add `--independent_samples` to let each panel show every galaxy that can be placed on it.
 
 ## Flux sources
 
@@ -35,11 +49,15 @@ With `--snr_cut N`, a line with SNR < N counts as a non-detection, with a flux u
 
 Limits are plotted as open circles with arrows pointing in the direction of the limit. Without `--snr_cut`, every line with a positive measured flux is used and no limits are plotted.
 
+To discard non-detections instead of plotting them as limits, add `--discard_nondetections`. Any object with a line below the SNR cut is then left off the diagram that uses that line. The plot is saved under the same filename as with limits, so it overwrites that plot.
+
 ## Usage
 
 ```bash
-python plot_ohno.py --snr_cut 3                      # narrow-component fluxes (default)
-python plot_ohno.py --use_kinfit_fluxes --snr_cut 3  # kinematic fits
+python plot_ohno.py --snr_cut 3                          # narrow-component fluxes (default), non-detections as limits
+python plot_ohno.py --snr_cut 3 --discard_nondetections  # non-detections discarded
+python plot_ohno.py --snr_cut 3 --independent_samples    # each panel shows its own sample
+python plot_ohno.py --use_kinfit_fluxes --snr_cut 3      # kinematic fits
 ```
 
 It can also be run from IPython with `run plot_ohno.py --snr_cut 3`.
@@ -49,6 +67,8 @@ Useful options (see `util.py` for the full list):
 | Option | Meaning |
 |--------|---------|
 | `--snr_cut N` | SNR threshold for counting a line as detected (default: none) |
+| `--discard_nondetections` | Discard lines below `--snr_cut` instead of plotting them as limits (default: limits) |
+| `--independent_samples` | Let each panel show every galaxy that can be placed on it, instead of only galaxies on both (default: same galaxies on both) |
 | `--use_kinfit_fluxes` | Use the kinematic-fit pickles instead of the narrow-component fluxes |
 | `--input_dir`, `--output_dir` | Override the default data and output folders |
 | `--system` | Which machine/disk to use for the default folders: `hd` (external drive, if mounted), `local` or `gdrive` |

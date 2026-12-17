@@ -5,7 +5,7 @@
            With --snr_cut, lines below the SNR cut are treated as non-detections (upper limit on flux = snr_cut x uncertainty), and the line ratios are plotted as upper/lower limits accordingly
            Objects are uniquely identified by ID + pointing (the same ID can occur in different pointings)
     Author : Ayan
-    Created: 04-06-26
+    Created: 04-06-26, 17-12-26
     Example: run plot_ohno.py --snr_cut 3
              run plot_ohno.py --use_kinfit_fluxes --snr_cut 3
 '''

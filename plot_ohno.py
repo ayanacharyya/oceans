@@ -1,7 +1,7 @@
 '''
     Filename: plot_ohno.py
     Notes: Compares BPT (left) and OHNO (right) diagrams for OCEANS data, using the narrow-component integrated fluxes from OCEANS_narrow_fluxes.fits (default)
-           Tests how well the OHNO AGN/SF demarcation of Acharyya+26 (NebulaBayes-based, red line) recovers the BPT classification: objects above the Kewley+01 line on the BPT are plotted as stars on both panels, and the BPT vs OHNO classifications are printed as tables
+           Tests how well the OHNO AGN/SF demarcation of Acharyya+26 (NebulaBayes-based, red line) recovers the BPT classification: objects above the Kewley+01 line on the BPT by more than --agn_nsigma (default 1) sigma are plotted as stars on both panels (everything else as circles), and the BPT vs OHNO classifications are printed as tables
            By default, both panels show the same objects (those that can be placed on both diagrams); with --independent_samples, each panel shows every object that can be placed on it
            With --use_kinfit_fluxes, instead derives integrated fluxes from the 1-component fits to the 2D NIRSpec spectra in the kinematic fit pickles
            With --snr_cut, lines below the SNR cut are treated as non-detections (upper limit on flux = snr_cut x uncertainty), and the line ratios are plotted as upper/lower limits accordingly
@@ -12,6 +12,7 @@
     Example: run plot_ohno.py --snr_cut 3
              run plot_ohno.py --snr_cut 3 --discard_nondetections
              run plot_ohno.py --snr_cut 3 --independent_samples
+             run plot_ohno.py --snr_cut 3 --agn_nsigma 0
              run plot_ohno.py --use_kinfit_fluxes --snr_cut 3
 '''
 
@@ -244,24 +245,33 @@ def is_above_demarcation(x, y, line):
             return (x >= this_line['asymptote']) | (y > this_line['func'](x))
 
 # --------------------------------------------------------------------------------------------------------------------
-def classify_with_limits(df_data, line, extent=5.):
+def classify_with_limits(df_data, line, nsigma_agn=0., extent=5.):
     '''
-    Classifies each object in a dataframe (as returned by get_diagram_data()) as AGN or SF with respect to a given demarcation line, accounting for limits:
+    Classifies each object in a dataframe (as returned by get_diagram_data()) as AGN or SF with respect to a given demarcation line, accounting for limits and (for AGN) uncertainties:
     for a limit, the true ratio can lie anywhere along the arrow, so the region allowed by the limit(s) (out to extent dex) is sampled, and the object is
-        'AGN' if the whole allowed region lies on the AGN side of the line
-        'SF' if the whole allowed region lies on the SF side of the line
-        'ambiguous' if the allowed region straddles the line
-    Measurement uncertainties are not accounted for, i.e. detections are classified by their nominal position
+        'AGN' if the whole allowed region, widened by +/- nsigma_agn x the uncertainty along each measured axis (i.e. the nsigma_agn error box), lies on the AGN side of the line
+        'SF' if the whole allowed region (at the nominal position, without the error box) lies on the SF side of the line
+        'ambiguous' otherwise, i.e. if it straddles the line, or lies on the AGN side but within nsigma_agn of the line
+    So nsigma_agn > 0 makes the AGN classification more conservative, while the SF classification is unchanged; nsigma_agn = 0 classifies by the nominal position alone
     Returns pandas Series of class labels, indexed by uid
     '''
     classes = []
     steps = np.linspace(0, extent, 101)
+    offsets = np.linspace(-1, 1, 21) * nsigma_agn
     for _, row in df_data.iterrows():
+        # ---------region allowed by the limits, at the nominal position-------
         xs = row['x'] + (row['x_lim'] * steps if row['x_lim'] != 0 else 0.)
         ys = row['y'] + (row['y_lim'] * steps if row['y_lim'] != 0 else 0.)
-        xx, yy = np.meshgrid(np.atleast_1d(xs), np.atleast_1d(ys))
-        above = is_above_demarcation(xx, yy, line)
-        classes.append('AGN' if above.all() else 'SF' if (~above).all() else 'ambiguous')
+        above = is_above_demarcation(*np.meshgrid(np.atleast_1d(xs), np.atleast_1d(ys)), line)
+
+        # ---------same region, widened by the nsigma_agn error box along the measured axes-------
+        x_u = row['x_u'] if np.isfinite(row['x_u']) else 0.
+        y_u = row['y_u'] if np.isfinite(row['y_u']) else 0.
+        xs_box = np.add.outer(np.atleast_1d(xs), offsets * x_u if row['x_lim'] == 0 else [0.]).flatten()
+        ys_box = np.add.outer(np.atleast_1d(ys), offsets * y_u if row['y_lim'] == 0 else [0.]).flatten()
+        above_box = is_above_demarcation(*np.meshgrid(xs_box, ys_box), line)
+
+        classes.append('AGN' if above_box.all() else 'SF' if (~above).all() else 'ambiguous')
 
     return pd.Series(classes, index=df_data['uid'].values, dtype=object)
 
@@ -309,8 +319,8 @@ def get_diagram_data(df, xnum, xden, ynum, yden, diag):
 def plot_line_ratio_diagram(df, ax, args, ynum='OIII', yden='Hb', xnum='NeIII', xden='OII', diag='OHNO', bpt_class=None, xlim=None, ylim=None, cmin=None, cmax=None, hide_xaxis=False, hide_yaxis=False, hide_cbar=True, show_marker_legend=False):
     '''
     Plots a given line ratio diagram (e.g. OHNO, BPT) using integrated fluxes from a dataframe (already passed through apply_snr_cut()), on a given axis handle, color-coded by redshift
-    The marker shape shows each object's BPT class (bpt_class: pandas Series of 'AGN'/'SF'/'ambiguous' indexed by uid, from classify_with_limits() on the BPT diagram):
-        stars = above the Kewley+01 line on the BPT, circles = below it, diamonds = no secure BPT class (straddles the line given its limits, or not on the BPT at all)
+    The marker shape shows each object's BPT class (bpt_class: pandas Series of 'AGN'/'non-AGN' indexed by uid):
+        stars = securely above the Kewley+01 line on the BPT, by more than args.agn_nsigma sigma; circles = everything else (below the line, above it but within args.agn_nsigma sigma, limits that straddle it, or not on the BPT at all)
     Objects with all four lines detected are plotted as filled markers with error bars
     Objects where one line of a ratio is not detected are plotted as open markers with arrows, pointing in the direction(s) of the upper/lower limit(s)
     Objects where neither line of a ratio is detected (or either is not measured) are not plotted, since that ratio is unconstrained
@@ -318,9 +328,9 @@ def plot_line_ratio_diagram(df, ax, args, ynum='OIII', yden='Hb', xnum='NeIII', 
     Returns the axis handle, and the dataframe of plotted line ratios (as returned by get_diagram_data())
     '''
     label_dict = {'OIII': r'[OIII]', 'Hb': r'H$\beta$', 'NeIII': r'[NeIII]', 'OII': r'[OII]', 'NII': r'[NII]', 'Ha': r'H$\alpha$'}
-    marker_dict = {'AGN': {'marker': '*', 's': 130, 'label': 'BPT: above Kewley+01'},
-                   'SF': {'marker': 'o', 's': 30, 'label': 'BPT: below Kewley+01'},
-                   'none': {'marker': 'D', 's': 20, 'label': 'BPT: no secure class'},
+    agn_text = f'above Kewley+01 by >{args.agn_nsigma:g}$\\sigma$' if args.agn_nsigma > 0 else 'securely above Kewley+01'
+    marker_dict = {'AGN': {'marker': '*', 's': 130, 'label': f'BPT: {agn_text}'},
+                   'non-AGN': {'marker': 'o', 's': 30, 'label': f'BPT: not {agn_text}'},
                    }
     arrow_length = 0.25 # dex
 
@@ -333,7 +343,7 @@ def plot_line_ratio_diagram(df, ax, args, ynum='OIII', yden='Hb', xnum='NeIII', 
 
     # -----------assigning markers based on BPT class--------------
     if bpt_class is None: bpt_class = pd.Series(dtype=object)
-    obj_class = df_data['uid'].map(bpt_class).fillna('none').replace('ambiguous', 'none').values
+    obj_class = df_data['uid'].map(bpt_class).fillna('non-AGN').values
 
     # -----------plotting error bars and limit arrows--------------
     norm = mplcolors.Normalize(vmin=cmin, vmax=cmax)
@@ -388,12 +398,13 @@ def compare_bpt_ohno_classes(bpt_class, df_ohno):
         table = pd.crosstab(bpt_on_ohno.values, ohno_class, rownames=['BPT (Kewley+01)'], colnames=[f'OHNO ({DEMARCATION_DICT[line]["label"]})'], margins=True, margins_name='Total')
         print(f'\nClassification of the {len(df_ohno)} objects on both diagrams, BPT vs OHNO with {DEMARCATION_DICT[line]["label"]}:\n{table}')
 
-        both_secure = (bpt_on_ohno.values != 'ambiguous') & (ohno_class != 'ambiguous')
-        if both_secure.any():
-            n_agree = (bpt_on_ohno.values[both_secure] == ohno_class[both_secure]).sum()
-            n_bpt_agn = (bpt_on_ohno.values[both_secure] == 'AGN').sum()
-            n_agn_recovered = ((bpt_on_ohno.values == 'AGN') & (ohno_class == 'AGN') & both_secure).sum()
-            print(f'Among {both_secure.sum()} objects with a secure class on both: {n_agree} agree; {n_agn_recovered} of {n_bpt_agn} BPT-AGN are also AGN on OHNO with {DEMARCATION_DICT[line]["label"]}')
+        ohno_secure = ohno_class != 'ambiguous' # BPT class is always AGN or non-AGN
+        if ohno_secure.any():
+            bpt_is_agn, ohno_is_agn = bpt_on_ohno.values == 'AGN', ohno_class == 'AGN'
+            n_agree = (bpt_is_agn == ohno_is_agn)[ohno_secure].sum()
+            n_bpt_agn = (bpt_is_agn & ohno_secure).sum()
+            n_agn_recovered = (bpt_is_agn & ohno_is_agn).sum()
+            print(f'Among {ohno_secure.sum()} objects with a secure OHNO class: {n_agree} agree (AGN on both, or non-AGN on BPT and SF on OHNO); {n_agn_recovered} of {n_bpt_agn} BPT-AGN are also AGN on OHNO with {DEMARCATION_DICT[line]["label"]}')
 
     return
 
@@ -424,8 +435,9 @@ def plot_ohno_bpt(df_spec, args, fig_dir, figname, title=''):
 
     # -------------classifying objects on the BPT-------------------
     df_bpt, _ = get_diagram_data(df_spec, 'NII', 'Ha', 'OIII', 'Hb', 'BPT')
-    bpt_class = classify_with_limits(df_bpt, 'K01')
-    print(f'BPT classes with respect to Kewley+01: {bpt_class.value_counts().to_dict()}')
+    bpt_class = classify_with_limits(df_bpt, 'K01', nsigma_agn=args.agn_nsigma)
+    bpt_class = bpt_class.where(bpt_class == 'AGN', 'non-AGN') # two classes only: AGN if securely above Kewley+01 (by > agn_nsigma sigma), non-AGN otherwise (including limits that straddle the line)
+    print(f'BPT classes with respect to Kewley+01 (AGN only if above it by > {args.agn_nsigma:g} sigma): {bpt_class.value_counts().to_dict()}')
 
     # -------------making the plot-------------------
     axes[0], df_bpt = plot_line_ratio_diagram(df_spec, axes[0], args, ynum='OIII', yden='Hb', xnum='NII', xden='Ha', diag='BPT', bpt_class=bpt_class, xlim=[-1.8, 1.6], ylim=ylim, cmin=cmin, cmax=cmax, hide_xaxis=False, hide_yaxis=False, hide_cbar=True)

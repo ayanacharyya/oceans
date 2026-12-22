@@ -67,6 +67,7 @@ def parse_args():
     parser.add_argument('--use_kinfit_fluxes', dest='use_kinfit_fluxes', action='store_true', default=False, help='Derive integrated fluxes from the kinematic fit pickles (instead of the narrow-component fluxes in OCEANS_narrow_fluxes.fits)? Default is no.')
     parser.add_argument('--discard_nondetections', dest='discard_nondetections', action='store_true', default=False, help='Discard lines below --snr_cut altogether, instead of treating them as upper limits? Default is no (i.e. treat them as upper limits).')
     parser.add_argument('--independent_samples', dest='independent_samples', action='store_true', default=False, help='Let the BPT and OHNO panels each show every object that can be placed on that diagram, instead of only the objects that can be placed on both? Default is no (i.e. the same objects on both panels).')
+    parser.add_argument('--agn_nsigma', metavar='agn_nsigma', type=float, action='store', default=1., help='An object is classified as AGN on the BPT only if it lies above the Kewley+01 line by more than this many sigma (i.e. its whole n-sigma error box is above the line); 0 means use the nominal position alone. Default is 1')
 
     # ------- wrap up and processing args ------------------------------
     args = parser.parse_args()
